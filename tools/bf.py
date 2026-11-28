@@ -163,6 +163,87 @@ def format_bf(source: str, *, max_width: int = 72, indent: str = "  ") -> str:
     return ("\n".join(lines) + "\n") if lines else ""
 
 
+def _compile_ir(code: str) -> list[tuple[str, object]]:
+    """Compile stripped Brainfuck code into a semantic-preserving RLE + linear-loop IR."""
+    # First pass: RLE and [-] / [+]
+    ir: list[tuple[str, object]] = []
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch in "+-":
+            delta = 0
+            while i < n and code[i] in "+-":
+                delta += 1 if code[i] == "+" else -1
+                i += 1
+            delta &= 0xFF
+            if delta:
+                ir.append(("ADD", delta))
+        elif ch in "<>":
+            shift = 0
+            while i < n and code[i] in "<>":
+                shift += 1 if code[i] == ">" else -1
+                i += 1
+            if shift:
+                ir.append(("MOV", shift))
+        elif code[i : i + 3] in ("[-]", "[+]"):
+            ir.append(("CLR", 0))
+            i += 3
+        elif ch == "[":
+            # Try to match a pure linear transfer/multiply loop: no nested [], no .,
+            j = i + 1
+            off = 0
+            min_off = 0
+            max_off = 0
+            deltas: dict[int, int] = {}
+            linear = True
+            while j < n and code[j] != "]":
+                c = code[j]
+                if c in "[.,":
+                    linear = False
+                    break
+                if c == ">":
+                    off += 1
+                    if off > max_off:
+                        max_off = off
+                elif c == "<":
+                    off -= 1
+                    if off < min_off:
+                        min_off = off
+                elif c == "+":
+                    deltas[off] = deltas.get(off, 0) + 1
+                elif c == "-":
+                    deltas[off] = deltas.get(off, 0) - 1
+                j += 1
+            if linear and j < n and off == 0 and deltas.get(0, 0) in (-1, 1):
+                step_dir = deltas.pop(0)
+                items = tuple((o, d) for o, d in deltas.items() if d != 0)
+                ir.append(("LIN", (step_dir, min_off, max_off, items)))
+                i = j + 1
+            else:
+                ir.append(("JZ", 0))
+                i += 1
+        elif ch == "]":
+            ir.append(("JNZ", 0))
+            i += 1
+        elif ch == ".":
+            ir.append(("OUT", 0))
+            i += 1
+        elif ch == ",":
+            ir.append(("IN", 0))
+            i += 1
+
+    stack: list[int] = []
+    for idx, (op, _) in enumerate(ir):
+        if op == "JZ":
+            stack.append(idx)
+        elif op == "JNZ":
+            start = stack.pop()
+            ir[start] = ("JZ", idx)
+            ir[idx] = ("JNZ", start)
+    return ir
+
+
 def run_bf(
     source: str,
     stdin_data: str = "",
@@ -183,6 +264,54 @@ def run_bf(
     in_bytes = stdin_data.encode("latin-1")
     out_bytes = bytearray()
     steps = 0
+
+    if not trace:
+        ir = _compile_ir(code)
+        ir_len = len(ir)
+        while pc < ir_len:
+            if steps >= max_steps:
+                raise BrainfuckError(f"Execution exceeded max_steps ({max_steps})")
+            op, arg = ir[pc]
+            if op == "ADD":
+                tape[ptr] = (tape[ptr] + arg) & 0xFF  # type: ignore[operator]
+            elif op == "MOV":
+                ptr += arg  # type: ignore[operator]
+                if ptr >= tape_size:
+                    raise BrainfuckError(f"Tape pointer out of bounds (>= {tape_size})")
+                if ptr < 0:
+                    raise BrainfuckError("Tape pointer out of bounds (< 0)")
+            elif op == "CLR":
+                tape[ptr] = 0
+            elif op == "LIN":
+                v = tape[ptr]
+                if v:
+                    step_dir, min_off, max_off, items = arg  # type: ignore[misc]
+                    if ptr + min_off < 0:
+                        raise BrainfuckError("Tape pointer out of bounds (< 0)")
+                    if ptr + max_off >= tape_size:
+                        raise BrainfuckError(f"Tape pointer out of bounds (>= {tape_size})")
+                    mult = v if step_dir == -1 else (256 - v)
+                    for off, delta in items:
+                        tape[ptr + off] = (tape[ptr + off] + mult * delta) & 0xFF
+                    tape[ptr] = 0
+            elif op == "OUT":
+                out_bytes.append(tape[ptr])
+            elif op == "IN":
+                if in_idx < len(in_bytes):
+                    tape[ptr] = in_bytes[in_idx]
+                    in_idx += 1
+                else:
+                    tape[ptr] = eof_value & 0xFF
+            elif op == "JZ":
+                if tape[ptr] == 0:
+                    pc = arg  # type: ignore[assignment]
+            elif op == "JNZ":
+                if tape[ptr] != 0:
+                    pc = arg  # type: ignore[assignment]
+            pc += 1
+            steps += 1
+        return out_bytes.decode("latin-1"), tape, ptr, steps
+
     code_len = len(code)
 
     while pc < code_len:
