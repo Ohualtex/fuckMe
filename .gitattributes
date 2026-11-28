@@ -1,1 +1,1 @@
-*.bf linguist-language=Brainfuck
+*.bf linguist-language=Brainfuck linguist-detectable=true linguist-generated=false linguist-vendored=false
